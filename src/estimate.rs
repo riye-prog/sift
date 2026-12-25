@@ -21,7 +21,7 @@ pub(crate) struct Key {
 
 impl Key {
     pub(crate) fn new(filter: &Filter, effort: Effort) -> Self {
-        let mut filter = filter.clone();
+        let mut filter = filter.active();
         filter.rules.retain(|r| filter.starts[r.start as usize]);
         filter.rules.sort_by_key(|r| (r.start as usize, r.item, r.enchant, r.count));
         filter.smith = filter.starts[Start::Village as usize] && filter.needs_smith();

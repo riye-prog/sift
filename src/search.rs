@@ -1,6 +1,6 @@
 use crate::biome::{BIOMES, NO_VILLAGE, PortalKind, ShipKind, VILLAGES, is_spawnable};
 use crate::chests::{Ship, temple, treasure};
-use crate::filter::{BASTIONS, Filter, Hit, NETHER, Start};
+use crate::filter::{BASTIONS, Filter, Hit, Mode, NETHER, Start};
 use crate::lattice::{Grid, Walker};
 use crate::layers::{Hunch, Rect, Scratch, Sisters, Wet};
 use crate::loot::{BOOK, DIAMOND, FIRE_CHARGE, FLINT, FLINT_AND_STEEL, GOLD, GOLD_BLOCK, Haul, IRON, OBSIDIAN, TNT};
@@ -62,20 +62,26 @@ pub struct Shared {
     floors: [AtomicU32; 5],
     counters: Counters,
     fixed: bool,
+    first_only: bool,
     lists: Mutex<[Vec<Hit>; 5]>,
 }
 
 impl Shared {
     pub fn new(filter: Filter) -> Self {
         Shared {
-            filter,
+            filter: filter.active(),
             stop: AtomicBool::new(false),
             floors: std::array::from_fn(|_| AtomicU32::new(FLOOR.to_bits())),
             counters: Counters::default(),
             bars: std::array::from_fn(|_| AtomicI32::new(i32::MAX)),
             fixed: false,
+            first_only: false,
             lists: Mutex::new(Default::default()),
         }
+    }
+
+    pub fn first_match(filter: Filter) -> Self {
+        Self { first_only: true, ..Self::new(filter) }
     }
 
     pub fn with_bar(filter: Filter, bar: i32) -> Self {
@@ -125,6 +131,9 @@ impl Shared {
         }
         let at = list.partition_point(|h| h.score <= hit.score);
         list.insert(at, hit);
+        if self.first_only {
+            self.finish();
+        }
         list.truncate(KEEP);
         if list.len() == KEEP && !self.fixed {
             self.bars[slot].store(list[KEEP - 1].score, Relaxed);
@@ -340,6 +349,10 @@ impl<'a> Worker<'a> {
     }
 
     pub fn unit(&mut self) {
+        if !self.shared.filter.mode.overworld() {
+            self.independent();
+            return;
+        }
         let Some(index) = (0..self.plans.len()).min_by_key(|i| self.plans[*i].spent) else { return };
         let began = Instant::now();
         let mut plan = self.plans.swap_remove(index);
@@ -418,7 +431,7 @@ impl<'a> Worker<'a> {
             self.count(walked as u64, walked as u64 * share / usable as u64);
             for seed in &seeds {
                 self.inspect(plan, *seed, &mut passes, &mut hits);
-                if passes >= PASSES || hits >= HITS {
+                if self.shared.stop.load(Relaxed) || passes >= PASSES || hits >= HITS {
                     return;
                 }
             }
@@ -436,6 +449,9 @@ impl<'a> Worker<'a> {
     fn inspect(&mut self, plan: &mut Plan, seed: u64, passes: &mut u32, hits: &mut u32) {
         let start = plan.start;
         let filter = &self.shared.filter;
+        if filter.check_end() && !filter.end.accepts_tower(seed) {
+            return;
+        }
         let mut sites = [(0i32, 0i32, false); 4];
         if filter.bastion_distance > 0 || filter.fortress_distance > 0 {
             for (site, (rx, rz)) in sites.iter_mut().zip(REGIONS) {
@@ -444,12 +460,23 @@ impl<'a> Worker<'a> {
             }
         }
         let mut nether = None;
+        let end = std::cell::OnceCell::new();
         let mut try_chunk = |worker: &mut Self, chunk: (i32, i32)| {
+            if worker.shared.stop.load(Relaxed) {
+                return;
+            }
             let Some((route, site, picks)) = worker.route(start, seed, chunk, &sites, &mut nether, plan.floor) else { return };
+            let setup = if filter.check_end() {
+                let Some(setup) = *end.get_or_init(|| filter.end.check(seed)) else { return };
+                Some(setup)
+            } else {
+                None
+            };
             *passes += 1;
             worker.tally.passed += 1;
             let began = Instant::now();
-            if let Some(hit) = worker.settle(start, seed, site, route, &picks) {
+            if let Some(mut hit) = worker.settle(start, seed, site, route, &picks) {
+                hit.end = setup;
                 *hits += 1;
                 worker.tally.found += 1;
                 worker.shared.insert(hit);
@@ -479,6 +506,34 @@ impl<'a> Worker<'a> {
         let filter = &self.shared.filter;
         let bar = self.shared.bar(start);
         let entry = (middle(chunk.0) >> 3, middle(chunk.1) >> 3);
+        self.nether_route(seed, entry, sites, nether, bar, |score, nearest| {
+            let range = filter.start_distance.min(bar.saturating_sub(score + nearest + 1));
+            if range <= 0 || SpawnPicks::best_odds(range as f32) < floor {
+                return None;
+            }
+            let site = self.site(start, seed, chunk)?;
+            if SpawnPicks::best_odds(range as f32) * site.odds < floor {
+                return None;
+            }
+            let picks = SpawnPicks::new(seed);
+            if picks.odds(middle(chunk.1), range) * site.odds < floor {
+                return None;
+            }
+            Some((site, picks))
+        })
+        .map(|(route, (site, picks))| (route, site, picks))
+    }
+
+    fn nether_route<T>(
+        &self,
+        seed: u64,
+        entry: (i32, i32),
+        sites: &[(i32, i32, bool)],
+        nether: &mut Option<NetherBiomes>,
+        bar: i32,
+        before_biomes: impl FnOnce(i32, i32) -> Option<T>,
+    ) -> Option<(Route, T)> {
+        let filter = &self.shared.filter;
         let gap = |site: &(i32, i32, bool)| far(middle(site.0) - entry.0, middle(site.1) - entry.1);
         let mut score = 0;
         let mut fortress = None;
@@ -507,18 +562,7 @@ impl<'a> Worker<'a> {
             }
             options.sort();
         }
-        let range = filter.start_distance.min(bar.saturating_sub(score + options.first().map_or(0, |o| o.0) + 1));
-        if range <= 0 || SpawnPicks::best_odds(range as f32) < floor {
-            return None;
-        }
-        let site = self.site(start, seed, chunk)?;
-        if SpawnPicks::best_odds(range as f32) * site.odds < floor {
-            return None;
-        }
-        let picks = SpawnPicks::new(seed);
-        if picks.odds(middle(chunk.1), range) * site.odds < floor {
-            return None;
-        }
+        let checked = before_biomes(score, options.first().map_or(0, |o| o.0))?;
         let mut bastion = None;
         if filter.bastion_distance > 0 || filter.no_deltas {
             let nether = nether.get_or_insert_with(|| NetherBiomes::new(seed));
@@ -531,7 +575,68 @@ impl<'a> Worker<'a> {
                 score += best.0;
             }
         }
-        (score < bar).then_some((Route { bastion, fortress, score }, site, picks))
+        (score < bar).then_some((Route { bastion, fortress, score }, checked))
+    }
+
+    fn independent(&mut self) {
+        let f = &self.shared.filter;
+        let mut tally = Tally::default();
+        for _ in 0..256 {
+            if self.shared.stop.load(Relaxed) {
+                break;
+            }
+            let seed = split_mix(&mut self.random);
+            // Ranked treats zero as an unset dimension or RNG seed.
+            if seed == 0 { continue; }
+            tally.tested += 1;
+            tally.covered += 1;
+            // Standalone searches share one result bucket. No overworld start is tested.
+            let mut h = Hit {
+                mode: f.mode,
+                seed: seed as i64,
+                start: Start::Village,
+                spawn: f.entry,
+                start_at: (0, 0),
+                start_distance: 0,
+                bastion: None,
+                fortress: None,
+                end: None,
+                trades: None,
+                loot: String::new(),
+                chest: vec![],
+                score: 0,
+            };
+            match f.mode {
+                Mode::End => {
+                    let Some(setup) = f.end.check(seed) else { continue };
+                    h.end = Some(setup);
+                    h.score = setup.node;
+                }
+                Mode::Nether => {
+                    let sites = REGIONS.map(|(rx, rz)| {
+                        let (x, z, state) = NETHER.chunk(seed, rx, rz);
+                        (x, z, (step(state) >> 17) as u32 % 5 >= 2)
+                    });
+                    let Some((route, ())) = self.nether_route(seed, f.entry, &sites, &mut None, self.shared.bar(h.start), |_, _| Some(())) else { continue };
+                    h.bastion = route.bastion;
+                    h.fortress = route.fortress;
+                    h.score = route.score;
+                }
+                Mode::Rng => {
+                    let totals = crate::barter::totals(seed, f.barter.gold);
+                    if !f.barter.accepts(&totals) {
+                        continue;
+                    }
+                    h.trades = Some((f.barter.gold, totals));
+                    h.score = -totals.iter().enumerate().filter(|(i, _)| f.barter.counts[*i] > 0).map(|(_, n)| *n).sum::<i32>();
+                }
+                _ => unreachable!(),
+            }
+            tally.found += 1;
+            self.shared.insert(h);
+            break;
+        }
+        self.shared.add(tally, Start::Village);
     }
 
     fn site(&self, start: Start, seed: u64, chunk: (i32, i32)) -> Option<Site> {
@@ -710,6 +815,9 @@ impl<'a> Worker<'a> {
                 _ => describe(filter, start, &site.haul),
             };
             return Some(Hit {
+                mode: filter.mode,
+                end: None,
+                trades: None,
                 seed: world as i64,
                 start,
                 spawn,
@@ -810,6 +918,26 @@ fn describe(filter: &Filter, start: Start, haul: &Haul) -> (String, Vec<String>)
 
 impl Hit {
     pub fn line(&self) -> String {
+        if let Some((gold, items)) = self.trades {
+            return format!("{}\tRanked RNG\t{} gold\t{}", self.seed, gold, crate::barter::describe(&items).join(", "));
+        }
+        let setup = self.end.map(|e| match e.rng_seed {
+            Some(seed) => format!("{}\tRanked RNG {seed}", e.summary()),
+            None => e.summary(),
+        });
+        if self.mode == Mode::End {
+            return format!("{}\tEnd\t{}", self.seed, setup.unwrap());
+        }
+        if self.mode == Mode::Nether {
+            return format!(
+                "{}\tNether\tentry {} {}\tbastion {}\tfortress {}",
+                self.seed,
+                self.spawn.0,
+                self.spawn.1,
+                self.bastion.map_or("-".into(), |b| format!("{} {} {} ({} away)", BASTIONS[b.0 as usize], b.1, b.2, b.3)),
+                self.fortress.map_or("-".into(), |f| format!("{} {} ({} away)", f.0, f.1, f.2))
+            );
+        }
         format!(
             "{}\t{}\tspawn {} {}\tstart {} {} ({} away)\tbastion {}\tfortress {}\t{}",
             self.seed,
@@ -821,7 +949,7 @@ impl Hit {
             self.start_distance,
             self.bastion.map_or("-".into(), |b| format!("{} {} {} ({} away)", BASTIONS[b.0 as usize], b.1, b.2, b.3)),
             self.fortress.map_or("-".into(), |f| format!("{} {} ({} away)", f.0, f.1, f.2)),
-            self.loot
+            setup.map_or_else(|| self.loot.clone(), |e| format!("{}\t{}", self.loot, e))
         )
     }
 }

@@ -1,7 +1,7 @@
 use crate::classic::{Classic, icon};
 use crate::engine::{Effort, Engine};
 use crate::estimate::{History, Key as EstimateKey, Predictor, Sample};
-use crate::filter::{FARTHEST, Filter, Hit, LootOdds, Rule, Start};
+use crate::filter::{FARTHEST, Filter, Hit, LootOdds, Mode, Rule, Start};
 use crate::look::Look;
 use crate::loot::{BOOK, Choice};
 use crate::midnight::Midnight;
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 const NAME: &str = "Sift";
 const ABOUT: &str = "Seed Finder for 1.16.1";
 const BUTTONS: [f32; 5] = [0.0, 28.0, 56.0, 92.0, 120.0];
-const TABS: [&str; 5] = ["Start", "Chest Loot", "Nether", "Performance", "Look"];
-const LOOK_TAB: usize = 4;
+const TABS: [&str; 7] = ["Start", "Chest Loot", "Nether", "End", "Trades", "Performance", "Look"];
+const LOOK_TAB: usize = 6;
 const COLUMNS: [&str; 6] = ["Seed", "Start", "Distance", "Bastion", "Fortress", "Chest Loot"];
 const PLACES: [&str; 5] = ["Village blacksmith", "Ruined portal", "Shipwreck", "Desert temple", "Buried treasure"];
 const NAMES: [&str; 5] = ["Village", "Ruined portal", "Shipwreck", "Desert temple", "Buried treasure"];
@@ -52,7 +52,16 @@ struct Pick {
     count: i32,
 }
 
+#[derive(Default)]
+struct Results {
+    hits: Vec<Hit>,
+    searched: Option<Filter>,
+    chosen: Option<i64>,
+    before: (u64, Duration),
+}
+
 pub struct App {
+    saved: [Results; 5],
     pub filter: Filter,
     pub effort: Effort,
     pub tab: usize,
@@ -139,6 +148,7 @@ impl App {
         let start = Start::Portal as usize;
         let sword = choices[start].iter().position(|c| BOOK.items[c.item as usize] == "golden_sword").unwrap_or(0);
         App {
+            saved: Default::default(),
             filter: Filter::default(),
             effort: Effort::Medium,
             tab: 0,
@@ -174,7 +184,7 @@ impl App {
 
     fn begin(&mut self) {
         self.predictor.cancel();
-        if self.searched.as_ref() != Some(&self.filter) {
+        if self.searched.as_ref() != Some(&self.filter.active()) {
             self.hits.clear();
             self.before = (0, Duration::ZERO);
             self.chosen = None;
@@ -183,7 +193,7 @@ impl App {
         self.speed = Speed::default();
         self.seen = 0;
         self.note = None;
-        self.searched = Some(self.filter.clone());
+        self.searched = Some(self.filter.active());
         self.engine = Some(Engine::start(self.filter.clone(), self.effort, self.hits.clone()));
     }
 
@@ -195,6 +205,9 @@ impl App {
             self.arrange();
             let tally = engine.shared.tally();
             self.before = (self.before.0 + tally.found, self.before.1 + elapsed);
+            if !self.filter.mode.overworld() {
+                return;
+            }
             let key = EstimateKey::new(&engine.shared.filter, self.effort);
             let sample = Sample::new(elapsed, tally.matches);
             if let Some(path) = history_path() {
@@ -209,9 +222,12 @@ impl App {
     }
 
     fn reset(&mut self) {
+        self.saved = Default::default();
         let fresh = Filter::default();
         self.nether = [(true, fresh.bastion_distance), (true, fresh.fortress_distance)];
         self.filter = fresh;
+        self.tab = 0;
+        self.order = (usize::MAX, false);
         self.rarity = [None; 5];
         self.marked = None;
         self.hits.clear();
@@ -234,15 +250,27 @@ impl App {
 
     fn arrange(&mut self) {
         let (column, backwards) = self.order;
-        let key = |h: &Hit| match column {
-            0 => h.seed,
-            1 => h.start as i64,
-            2 => h.start_distance as i64,
-            3 => h.bastion.map_or(0, |b| b.3 as i64),
-            4 => h.fortress.map_or(0, |f| f.2 as i64),
-            _ => h.score as i64,
+        let key = |h: &Hit| match (column, h.mode) {
+            (1..=4, Mode::Rng) => {
+                let (gold, t) = h.trades.unwrap();
+                [gold, t[8], t[14], t[9]][column - 1] as i64
+            }
+            (1..=4, Mode::End) => {
+                let e = h.end.unwrap();
+                [e.spawn as i32, e.front as i32, e.pillar, e.node][column - 1] as i64
+            }
+            (5, Mode::Rng) => crate::end::ranked_offset(h.seed).map_or(-1, |offset| (offset * 1000.) as i64),
+            (2, Mode::Nether) => h.score as i64,
+            _ => match column {
+                0 => h.seed,
+                1 => h.start as i64,
+                2 => h.start_distance as i64,
+                3 => h.bastion.map_or(0, |b| b.3 as i64),
+                4 => h.fortress.map_or(0, |f| f.2 as i64),
+                _ => h.score as i64,
+            },
         };
-        if column == 5 {
+        if column == 5 && self.filter.mode.overworld() {
             self.hits.sort_by(|a, b| a.loot.cmp(&b.loot));
         } else {
             self.hits.sort_by_key(|h| (key(h), h.score));
@@ -266,13 +294,87 @@ impl App {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
         let path = std::path::Path::new(&home).join("sift seeds.txt");
         let old = std::fs::read_to_string(&path).unwrap_or_default();
-        let known: std::collections::HashSet<&str> = old.lines().filter_map(|l| l.split('\t').next()).collect();
-        let fresh: Vec<String> = self.hits.iter().filter(|h| !known.contains(h.seed.to_string().as_str())).map(|h| h.line() + "\n").collect();
+        let known: std::collections::HashSet<&str> = old.lines().collect();
+        let fresh: Vec<String> = self.hits.iter().map(Hit::line).filter(|line| !known.contains(line.as_str())).map(|line| line + "\n").collect();
         let written = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut file| file.write_all(fresh.concat().as_bytes()));
         self.say(match written {
             Ok(()) => format!("Added {} to {}", plural(fresh.len(), "seed"), path.display()),
             Err(problem) => format!("Could not save: {problem}"),
         });
+    }
+
+    fn switch(&mut self, mode: Mode, tab: usize) {
+        if self.filter.mode == mode {
+            self.tab = tab;
+            return;
+        }
+        if mode == Mode::Nether
+            && let Some(hit) = self.hits.iter().find(|h| h.mode.overworld() && Some(h.seed) == self.chosen)
+        {
+            self.filter.entry = (hit.start_at.0 >> 3, hit.start_at.1 >> 3);
+        }
+        self.saved[self.filter.mode as usize] = Results { hits: std::mem::take(&mut self.hits), searched: self.searched.take(), chosen: self.chosen.take(), before: self.before };
+        let results = std::mem::take(&mut self.saved[mode as usize]);
+        self.hits = results.hits;
+        self.searched = results.searched;
+        self.chosen = results.chosen;
+        self.before = results.before;
+        self.note = None;
+        self.order = (usize::MAX, false);
+        self.tops[1] = 0;
+        if mode != Mode::Rng && self.filter.end.rng_seed.is_some() {
+            self.filter.end.rng_seed = self.saved[Mode::Rng as usize].chosen;
+        }
+        self.filter.mode = mode;
+        self.tab = tab;
+    }
+
+    fn end_page(&mut self, b: &mut Board) {
+        let f = &mut self.filter.end;
+        b.label(12., 12., "Spawn");
+        for (i, name) in crate::end::SPAWNS.iter().enumerate() {
+            b.check(91. + 94. * i as f32, 11., name, None, &mut f.spawns[i]);
+        }
+        b.check(397., 11., "Front", None, &mut f.front);
+        b.check(482., 11., "Back", None, &mut f.back);
+        b.label(12., 42., "Pillar Y");
+        for (i, on) in f.pillars.iter_mut().enumerate() {
+            b.check(91. + 50. * i as f32, 41., &(76 + 3 * i).to_string(), None, on);
+        }
+        b.label(12., 75., "Node Y");
+        b.spin("Minimum node", b.area(91., 71., 54., 21.), &mut f.min_y, 73, 100, 1);
+        b.label(153., 75., "to");
+        b.spin("Maximum node", b.area(177., 71., 54., 21.), &mut f.max_y, 73, 100, 1);
+        b.label(261., 75., "Max Ranked flyaway Y");
+        b.spin("Max flyaway Y", b.area(423., 71., 55., 21.), &mut f.flyaway_max, 83, 125, 1);
+        let selected = self.saved[Mode::Rng as usize].chosen;
+        let mut linked = f.rng_seed.is_some();
+        let on = b.enabled;
+        b.enabled = on && (selected.is_some() || linked);
+        b.check(12., 104., "Use selected Ranked RNG seed", None, &mut linked);
+        if linked {
+            f.rng_seed = selected.or(f.rng_seed);
+        } else {
+            f.rng_seed = None;
+        }
+        b.enabled = on;
+        b.label(260., 105., &f.rng_seed.map_or("Use the top of the range".into(), |s| s.to_string()));
+        b.hint(12., 128., "Diagonal zero cycle (7/8). Without an RNG seed, flyaway is about node Y + 10 to 25.");
+        b.hint(12., 146., "All dimensions checks the End when you narrow a filter here.");
+    }
+
+    fn trades_page(&mut self, b: &mut Board) {
+        let f = &mut self.filter.barter;
+        b.label(12., 9., "Gold ingots");
+        b.spin("Gold budget", b.area(91., 5., 55., 21.), &mut f.gold, 1, 999, 1);
+        b.hint(160., 9., "Counts are minimums. Tick an item for an exact count, including zero.");
+        for (j, i) in [8, 14, 9, 2, 3, 15, 10, 4, 0, 1, 5, 6, 7, 11, 12, 13, 16].into_iter().enumerate() {
+            let x = 10. + 197. * (j / 6) as f32;
+            let y = 32. + 22. * (j % 6) as f32;
+            let name = crate::barter::ITEMS[i];
+            b.check(x, y + 2., name, None, &mut f.exact[i]);
+            b.spin(&format!("Count {name}"), b.area(x + 135., y, 53., 20.), &mut f.counts[i], 0, 999, 1);
+        }
     }
 
     fn start_page(&mut self, board: &mut Board) {
@@ -355,7 +457,9 @@ impl App {
             board.hint(10.0, 115.0, "Everything in the list has to be in the chests of that start.");
         }
         board.enabled = true;
-        self.estimate(board);
+        if self.filter.mode.overworld() {
+            self.estimate(board);
+        }
         board.enabled = all_on;
     }
 
@@ -422,7 +526,15 @@ impl App {
         self.filter.bastion_distance = if self.nether[0].0 { self.nether[0].1 } else { 0 };
         self.filter.fortress_distance = if self.nether[1].0 { self.nether[1].1 } else { 0 };
         board.check(12.0, 96.0, "No basalt deltas around the portal", None, &mut self.filter.no_deltas);
-        board.hint(12.0, 118.0, "Measured in Nether blocks from where a portal built at the start comes out.");
+        if self.filter.mode == Mode::Nether {
+            board.label(12., 128., "Portal X");
+            board.spin("Portal X", board.area(74., 124., 58., 21.), &mut self.filter.entry.0, -32, 32, 1);
+            board.label(146., 128., "Z");
+            board.spin("Portal Z", board.area(165., 124., 58., 21.), &mut self.filter.entry.1, -32, 32, 1);
+            board.hint(240., 128., "Select an Overworld result first to fill these in.");
+        } else {
+            board.hint(12.0, 118.0, "Measured in Nether blocks from where a portal built at the start comes out.");
+        }
     }
 
     fn effort_page(&mut self, board: &mut Board) {
@@ -491,9 +603,21 @@ impl App {
         widths[..5].copy_from_slice(&metrics.columns);
         widths[5] = right - inside.left() - widths.iter().sum::<f32>();
         let mut x = inside.left();
-        for (index, name) in COLUMNS.iter().enumerate() {
+        let columns = match self.filter.mode {
+            Mode::End => ["End seed", "Spawn", "Side", "Pillar Y", "Node Y", "Ranked flyaway"],
+            Mode::Rng => ["RNG seed", "Gold", "Pearls", "Obsidian", "String", "Flight and other trades"],
+            Mode::Nether => ["Nether seed", "Entry X, Z", "Total", "Bastion", "Fortress", ""],
+            Mode::Overworld => ["Overworld seed", "Start", "Distance", "", "", "Chest Loot"],
+            Mode::Combined if self.hits.first().is_some_and(|h| h.end.is_some()) => ["Seed", "Start", "Distance", "Bastion", "Fortress", "End and chest loot"],
+            _ => COLUMNS,
+        };
+        for (index, name) in columns.iter().enumerate() {
             let head = Rect::from_min_size(pos2(x, inside.top()), vec2(widths[index], metrics.head));
-            let response = board.touch(name, head, Sense::click());
+            if name.is_empty() {
+                x += widths[index];
+                continue;
+            }
+            let response = board.touch(&format!("Column {index}"), head, Sense::click());
             skin.head(&painter, head, name, (self.order.0 == index).then_some(self.order.1), board.feel(&response));
             if response.clicked() {
                 self.order = if self.order == (index, true) { (usize::MAX, false) } else { (index, self.order.0 == index) };
@@ -531,15 +655,33 @@ impl App {
             twice |= response.double_clicked();
             let picked = self.chosen == Some(hit.seed);
             skin.line(&painter, line, picked, response.hovered());
-            let cells = [
-                hit.seed.to_string(),
-                NAMES[hit.start as usize].to_string(),
-                hit.start_distance.to_string(),
-                hit.bastion.map_or("-".into(), |b| format!("{} {}", KINDS[b.0 as usize], b.3)),
-                hit.fortress.map_or("-".into(), |f| f.2.to_string()),
-                hit.loot.clone(),
-            ];
-            let tags = [None, Some(Tag::Start(hit.start as usize)), None, hit.bastion.map(|b| Tag::Bastion(b.0 as usize)), None, None];
+            let cells = if let Some((gold, items)) = hit.trades {
+                let mut other = items;
+                for i in [8, 14, 9] {
+                    other[i] = 0;
+                }
+                [
+                    hit.seed.to_string(),
+                    gold.to_string(),
+                    items[8].to_string(),
+                    items[14].to_string(),
+                    items[9].to_string(),
+                    format!("{}  {}", crate::end::ranked_offset(hit.seed).map_or("Straight (1/8)".into(), |n| format!("Diagonal +{n:.1}")), crate::barter::describe(&other).join(", ")),
+                ]
+            } else if hit.mode == Mode::End {
+                let e = hit.end.unwrap();
+                [hit.seed.to_string(), crate::end::SPAWNS[e.spawn].into(), e.side().into(), e.pillar.to_string(), e.node.to_string(), e.flight()]
+            } else {
+                [
+                    hit.seed.to_string(),
+                    if hit.mode == Mode::Nether { format!("{}, {}", hit.spawn.0, hit.spawn.1) } else { NAMES[hit.start as usize].to_string() },
+                    (if hit.mode == Mode::Nether { hit.score } else { hit.start_distance }).to_string(),
+                    hit.bastion.map_or("-".into(), |b| format!("{} {}", KINDS[b.0 as usize], b.3)),
+                    hit.fortress.map_or("-".into(), |f| f.2.to_string()),
+                    hit.end.map_or_else(|| hit.loot.clone(), |e| format!("{}  {}", e.summary(), hit.loot)),
+                ]
+            };
+            let tags = [None, hit.mode.overworld().then_some(Tag::Start(hit.start as usize)), None, hit.bastion.map(|b| Tag::Bastion(b.0 as usize)), None, None];
             let mut x = line.left();
             let top = line.top() + ((metrics.row - LINE) / 2.0).floor();
             for (column, (words, width)) in cells.iter().zip(widths).enumerate() {
@@ -584,12 +726,18 @@ impl App {
             words.clone()
         } else if self.engine.is_some() {
             "Searching...".into()
+        } else if self.searched.as_ref().is_some_and(|f| *f != self.filter.active()) {
+            "Settings changed. Find Now to refresh.".into()
         } else if self.searched.is_some() {
             format!("Stopped. {} kept", plural(self.hits.len(), "seed"))
         } else {
             "Ready".into()
         };
-        let rate = if self.engine.is_some() && self.speed.rate > 0.0 { format!("{} seeds/s", pretty(self.speed.rate * 65536.0)) } else { String::new() };
+        let rate = if self.engine.is_some() && self.speed.rate > 0.0 {
+            format!("{} seeds/s", pretty(self.speed.rate * if self.filter.mode.overworld() { 65536.0 } else { 1.0 }))
+        } else {
+            String::new()
+        };
         let ran = time > Duration::ZERO;
         let panes = [rate, if ran { format!("{} matched", grouped(found)) } else { String::new() }, if ran { clock(time) } else { String::new() }];
         let mut right = area.right();
@@ -691,18 +839,56 @@ impl App {
         self.caption(ui, skin, inner.with_max_y(inner.top() + metrics.caption), scene);
         let client = inner.with_min_y(inner.top() + metrics.caption + 1.0);
         let gap = metrics.gap;
-        let tabs = Rect::from_min_max(client.min + vec2(gap, gap), pos2(client.right() - gap * 2.0 - metrics.button.x, client.top() + gap + metrics.strip + metrics.page));
+        let tabs = Rect::from_min_max(client.min + vec2(gap, gap), pos2(client.right() - gap * 2.0 - metrics.button.x, client.top() + gap + metrics.strip + metrics.page + 28.0));
         let mut page = ui.new_child(egui::UiBuilder::new().max_rect(tabs));
         let mut board = Board { ui: &mut page, skin, origin: tabs.min + vec2(0.0, metrics.strip) + metrics.inset, enabled: true };
         board.tabs(tabs, &TABS, &mut self.tab);
-        if self.tab != 1 { self.predictor.cancel(); }
+        board.enabled = !running;
+        board.label(12., 9., "Search");
+        for (x, mode, name, tab) in [
+            (76., Mode::Combined, "All dimensions", 0),
+            (212., Mode::Overworld, "Overworld", 0),
+            (321., Mode::Nether, "Nether", 2),
+            (407., Mode::End, "End", 3),
+            (477., Mode::Rng, "Ranked RNG", 4),
+        ] {
+            if board.radio(x, 8., name, self.filter.mode == mode) {
+                self.switch(mode, tab);
+            }
+        }
+        board.origin.y += 28.;
+        if self.tab != 1 {
+            self.predictor.cancel();
+        }
         board.enabled = !running || self.tab == LOOK_TAB;
-        match self.tab {
-            0 => self.start_page(&mut board),
-            1 => self.loot_page(&mut board),
-            2 => self.nether_page(&mut board),
-            LOOK_TAB => self.look_page(&mut board),
-            _ => self.effort_page(&mut board),
+        let active = match self.tab {
+            0 | 1 => self.filter.mode.overworld(),
+            2 => self.filter.mode.nether(),
+            3 => matches!(self.filter.mode, Mode::Combined | Mode::End),
+            4 => self.filter.mode == Mode::Rng,
+            _ => true,
+        };
+        if !active {
+            board.hint(
+                12.,
+                20.,
+                match self.tab {
+                    0 | 1 => "Select Overworld or All dimensions to use these filters.",
+                    2 => "Select Nether or All dimensions to use these filters.",
+                    3 => "Select End or All dimensions to use these filters.",
+                    _ => "Select Ranked RNG to search for piglin trades.",
+                },
+            );
+        } else {
+            match self.tab {
+                3 => self.end_page(&mut board),
+                4 => self.trades_page(&mut board),
+                0 => self.start_page(&mut board),
+                1 => self.loot_page(&mut board),
+                2 => self.nether_page(&mut board),
+                LOOK_TAB => self.look_page(&mut board),
+                _ => self.effort_page(&mut board),
+            }
         }
         let mut board = Board { ui, skin, origin: pos2(tabs.right() + gap, tabs.top() + metrics.strip), enabled: true };
         let ready = !running && self.filter.problem().is_none();
@@ -765,10 +951,27 @@ fn history_path() -> Option<std::path::PathBuf> {
 }
 
 fn details(hit: &Hit) -> Vec<Tagged> {
-    let mut lines = vec![
-        (format!("Spawn: {}, {}", hit.spawn.0, hit.spawn.1), None),
-        (format!("{}: {}, {}", NAMES[hit.start as usize], hit.start_at.0, hit.start_at.1), Some(Tag::Start(hit.start as usize))),
-    ];
+    if let Some((gold, items)) = hit.trades {
+        let mut lines = vec![(format!("Ranked RNG · {gold} ingots"), None)];
+        lines.extend(crate::barter::describe(&items).into_iter().map(|s| (s, None)));
+        return lines;
+    }
+    let mut lines = if hit.mode.overworld() {
+        vec![
+            (format!("Spawn: {}, {}", hit.spawn.0, hit.spawn.1), None),
+            (format!("{}: {}, {}", NAMES[hit.start as usize], hit.start_at.0, hit.start_at.1), Some(Tag::Start(hit.start as usize))),
+        ]
+    } else if hit.mode == Mode::Nether {
+        vec![(format!("Nether entry {}, {}", hit.spawn.0, hit.spawn.1), None)]
+    } else {
+        vec![]
+    };
+    if let Some(e) = hit.end {
+        lines.push((e.summary(), None));
+        if let Some(seed) = e.rng_seed {
+            lines.push((format!("Ranked RNG {seed}"), None));
+        }
+    }
     lines.extend(hit.bastion.map(|b| (format!("{} bastion: {}, {} (Nether)", KINDS[b.0 as usize], b.1, b.2), Some(Tag::Bastion(b.0 as usize)))));
     lines.extend(hit.fortress.map(|f| (format!("Fortress: {}, {} (Nether)", f.0, f.1), None)));
     if !hit.chest.is_empty() {
@@ -790,5 +993,54 @@ impl eframe::App for App {
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         self.skins[self.look as usize].as_ref().map_or([0.0; 4], |skin| skin.clear())
+    }
+}
+
+#[cfg(test)]
+mod dimension_ui {
+    use super::*;
+
+    #[test]
+    fn switching_keeps_seeds_and_transfers_portal_coordinates() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Look::Classic);
+        app.switch(Mode::Overworld, 0);
+        let shared = crate::search::Shared::first_match(app.filter.clone());
+        crate::search::Worker::new(&shared, 421).run();
+        app.hits = shared.best();
+        let ow = app.hits[0].clone();
+        app.chosen = Some(ow.seed);
+        app.switch(Mode::Nether, 2);
+        assert_eq!(app.filter.entry, (ow.start_at.0 >> 3, ow.start_at.1 >> 3));
+        assert!(app.hits.is_empty() && app.chosen.is_none());
+        app.switch(Mode::Overworld, 0);
+        assert_eq!(app.chosen, Some(ow.seed));
+        assert_eq!(app.hits, vec![ow]);
+    }
+
+    #[test]
+    fn all_modes_fit_both_looks() {
+        for look in Look::ALL {
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, look);
+            for (mode, tab) in [(Mode::Combined, 3), (Mode::Rng, 4), (Mode::Nether, 2), (Mode::End, 3), (Mode::Overworld, 0)] {
+                app.switch(mode, tab);
+                let size = app.skins[look as usize].as_ref().unwrap().metrics().size;
+                let area = Rect::from_min_size(pos2(0., 0.), size);
+                let input = egui::RawInput { screen_rect: Some(area), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+                output.textures_delta.clear();
+                assert!(!output.shapes.is_empty());
+                let skin = app.skins[look as usize].as_ref().unwrap();
+                let m = skin.metrics();
+                let width = size.x - 2. * m.edge - 3. * m.gap - m.button.x;
+                assert!(skin.tab_areas(area, &TABS).last().unwrap().right() <= width);
+                for name in crate::barter::ITEMS {
+                    let measured = skin.mark_size(name, None).x;
+                    assert!(measured <= 135., "{look:?} {name} {measured}");
+                }
+                assert!(width - m.inset.x >= 592.);
+            }
+        }
     }
 }

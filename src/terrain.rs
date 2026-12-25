@@ -35,18 +35,26 @@ struct Column {
 
 impl Terrain {
     pub fn new(seed: u64) -> Self {
+        Self::build(seed, true)
+    }
+
+    pub(crate) fn build(seed: u64, overworld: bool) -> Self {
         let mut rng = Rng::new(seed);
         let mut set = |count: usize, skip: u32| {
             rng.skip(skip);
             (0..count).map(|_| Perlin::new(&mut rng)).collect::<Vec<_>>()
         };
-        Terrain { low: set(16, 0), high: set(16, 0), main: set(8, 0), depth: set(16, 262 * 4 + 2620) }
+        Terrain { low: set(16, 0), high: set(16, 0), main: set(8, 0), depth: if overworld { set(16, 262 * 4 + 2620) } else { Vec::new() } }
     }
 
     fn density(&self, x: i32, y: i32, z: i32) -> f64 {
+        self.scaled_density(x, y, z, SCALE, SCALE)
+    }
+
+    pub(crate) fn scaled_density(&self, x: i32, y: i32, z: i32, horizontal: f64, vertical: f64) -> f64 {
         let (x, y, z) = (x as f64, y as f64, z as f64);
-        let narrow = SCALE / 80.0;
-        let tall = SCALE / 160.0;
+        let narrow = horizontal / 80.0;
+        let tall = vertical / 160.0;
         let mut blend = 0.0;
         let mut n = 1.0;
         for noise in &self.main {
@@ -58,8 +66,8 @@ impl Terrain {
             let mut total = 0.0;
             let mut n = 1.0;
             for noise in set {
-                let step = SCALE * n;
-                total += noise.sample(wrap(x * SCALE * n), wrap(y * SCALE * n), wrap(z * SCALE * n), step, y * step) / n;
+                let step = vertical * n;
+                total += noise.sample(wrap(x * horizontal * n), wrap(y * vertical * n), wrap(z * horizontal * n), step, y * step) / n;
                 n /= 2.0;
             }
             total / 512.0

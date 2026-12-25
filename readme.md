@@ -18,14 +18,28 @@ cargo run --release
 
 the finished program ends up at `target/release/sift`, and you can copy that anywhere. it should build on windows and linux too, but only macs have been tried.
 
-there are two extra modes for the terminal:
+the terminal can also run searches and benchmarks:
 
 ```
 target/release/sift find 10
 target/release/sift bench 10
+cargo run --release --locked --example dimensions -- 300
 ```
 
 `find` prints seeds for the default filter after that many seconds. `bench` measures all three effort levels.
+
+the dimensions example writes csv timings in milliseconds. each trial runs one worker until it finds a shared seed, then times three separate searches (or the reverse, on alternating trials). add the last three columns for the time to find a complete separate set. the nether search uses the overworld result’s portal coordinates. the profiles use an open spawn, then a narrower pillar and node range, then a specific portal, bastion type and front pillar. the clock includes worker setup and excludes window updates and copying.
+
+## private room seeds
+
+choose **all dimensions** for a single world seed. the default settings skip end generation until you narrow an end filter. for separate seeds in a [ranked private room](https://wiki.mcsrranked.com/gameplay/seed), stop each search before switching modes. sift keeps each list until you close the app or press new search.
+
+1. choose **overworld** and select a result. switch directly to **nether** to use that start’s coordinates divided by eight. otherwise the initial entry is 0, 0. you can edit both nether coordinates.
+2. choose **ranked rng** for barters. enter the number of gold ingots and minimum item totals. tick an item for an exact count, including zero. for example, enter 32 gold, 12 pearls and 4 obsidian, and tick only obsidian for at least 12 pearls and exactly 4 obsidian. hover over a result for all item totals. copy this number into the room’s rng seed field.
+3. choose **end** for diagonal zero cycles. select any combination of open, buried and overhang, front or back, and pillar heights from 76 through 103. sift calls a spawn buried when terrain reaches y52 above the platform center (100, 0), overhang when only the island-facing edge (98, 0) of those two points is covered, and open otherwise. irregular roofs can fool this two-point check.
+4. set the node y range and maximum estimated flyaway y. without a linked rng seed, sift uses the high end of the ranked range (node y + 25). select a diagonal ranked rng result and tick **use selected ranked rng seed** on the end tab to use its first height roll instead. straight (1/8) routes fall outside this model. the estimate assumes a vertical approach within ten blocks of the target. actual flight depends on the dragon’s position.
+
+the [ranked rng rules](https://wiki.mcsrranked.com/gameplay/rng) here assume ranked 6.1.1, rng base version 2, modified piglin trades starting from a fresh sequence, and a first-node reduction of 5. each ingot counts as one trade. custom room rules and other mod versions can change the results.
 
 ## what you can set
 

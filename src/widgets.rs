@@ -115,6 +115,10 @@ impl Board<'_> {
             for event in events {
                 match event {
                     Event::Text(words) => {
+                        if low < 0 && words.starts_with('-') {
+                            typing.words="-".into();
+                            typing.fresh=false;
+                        }
                         for digit in words.chars().filter(char::is_ascii_digit) {
                             if std::mem::take(&mut typing.fresh) {
                                 typing.words.clear();
@@ -135,7 +139,7 @@ impl Board<'_> {
                     _ => {}
                 }
             }
-            *value = typing.words.parse().unwrap_or(low).clamp(low, high);
+            *value = typing.words.parse().unwrap_or(low.max(0)).clamp(low, high);
             context.data_mut(|d| d.insert_temp(id, typing));
         }
         let buttons = Rect::from_min_max(pos2(area.right() - KNOB - 2.0, area.top() + 2.0), area.max - vec2(2.0, 2.0));

@@ -1,7 +1,9 @@
+pub mod barter;
 pub mod biome;
 pub mod chests;
 pub mod classic;
 pub mod clipboard;
+pub mod end;
 pub mod engine;
 mod estimate;
 pub mod filter;
