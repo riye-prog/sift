@@ -71,6 +71,8 @@ starts and bastion types each have their own color. the tick boxes on the start 
 
 in the list, click a column to sort by it, and rest the mouse on a seed to see coordinates and everything in its chests. save list adds the seeds to `sift seeds.txt` in your home folder.
 
+**copy to google sheets**. select a result and click **copy row**, then paste into an empty cell in sheets. shift-click **copy row** for the first paste to include column headings. each result uses the columns shown for that search, followed by **status**, **player** and **notes**. change `unverified` to `verified` in sheets after checking the seed, and enter the player name and notes there. sift marks the seed as text to preserve every digit. **copy seed** and double-click still copy just the number.
+
 classic uses tahoma and midnight uses your system's own font (san francisco on a mac, segoe on windows). if they're missing you get something close. midnight's glass is drawn by the graphics card, but the window only redraws a few times a second while searching, so it doesn't slow anything down. on a really old card you get flat dark panels instead.
 
 ## why it's quick
