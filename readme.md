@@ -32,7 +32,7 @@ the dimensions example writes csv timings in milliseconds. each trial runs one w
 
 ## private room seeds
 
-choose **all dimensions** for a single world seed. the default settings skip end generation until you narrow an end filter. for separate seeds in a [ranked private room](https://wiki.mcsrranked.com/gameplay/seed), stop each search before switching modes. sift keeps each list until you close the app or press new search.
+choose **all dimensions** for a single world seed. the default settings skip end generation until you narrow an end filter. for separate seeds in a [ranked private room](https://wiki.mcsrranked.com/gameplay/seed), stop each search before switching modes. sift keeps each list across restarts until you press **new search** or start a search with different filters in that mode.
 
 1. choose **overworld** and select a result. switch directly to **nether** to use that start’s coordinates divided by eight. otherwise the initial entry is 0, 0. you can edit both nether coordinates.
 2. choose **ranked rng** for barters. enter the number of gold ingots and minimum item totals. tick an item for an exact count, including zero. for example, enter 32 gold, 12 pearls and 4 obsidian, and tick only obsidian for at least 12 pearls and exactly 4 obsidian. hover over a result for all item totals. copy this number into the room’s rng seed field.
@@ -69,7 +69,13 @@ the [ranked rng rules](https://wiki.mcsrranked.com/gameplay/rng) here assume ran
 
 starts and bastion types each have their own color. the tick boxes on the start and nether tabs show which is which.
 
-in the list, click a column to sort by it, and rest the mouse on a seed to see coordinates and everything in its chests. save list adds the seeds to `sift seeds.txt` in your home folder.
+in the list, click a column to sort by it, and rest the mouse on a seed to see coordinates and everything in its chests.
+
+**saved results**. sift saves all five lists, selections and filters every five seconds while searching, when you stop and when you quit. searches reopen paused. press **find now** with the same filters to keep improving the list.
+
+sift automatically appends new rows from the results table to `Sift Found Seeds.txt` in your home folder. each line starts with the seed and includes its details. **new search** clears the lists in the app and leaves this file alone. **save list** still writes to the separate `sift seeds.txt` file.
+
+**copy to google sheets**. select a result and click **copy row**, then paste into an empty cell in sheets. shift-click **copy row** for the first paste to include column headings. each result uses the columns shown for that search, followed by **status**, **player** and **notes**. change `unverified` to `verified` in sheets after checking the seed, and enter the player name and notes there. sift marks the seed as text to preserve every digit. **copy seed** and double-click still copy just the number.
 
 classic uses tahoma and midnight uses your system's own font (san francisco on a mac, segoe on windows). if they're missing you get something close. midnight's glass is drawn by the graphics card, but the window only redraws a few times a second while searching, so it doesn't slow anything down. on a really old card you get flat dark panels instead.
 

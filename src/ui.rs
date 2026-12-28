@@ -13,9 +13,11 @@ use std::io::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod session;
+
 const NAME: &str = "Sift";
 const ABOUT: &str = "Seed Finder for 1.16.1";
-const BUTTONS: [f32; 5] = [0.0, 28.0, 56.0, 92.0, 120.0];
+const BUTTONS: [f32; 6] = [0.0, 28.0, 56.0, 92.0, 120.0, 148.0];
 const TABS: [&str; 7] = ["Start", "Chest Loot", "Nether", "End", "Trades", "Performance", "Look"];
 const LOOK_TAB: usize = 6;
 const COLUMNS: [&str; 6] = ["Seed", "Start", "Distance", "Bastion", "Fortress", "Chest Loot"];
@@ -52,7 +54,7 @@ struct Pick {
     count: i32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Results {
     hits: Vec<Hit>,
     searched: Option<Filter>,
@@ -61,6 +63,7 @@ struct Results {
 }
 
 pub struct App {
+    session: Option<session::Store>,
     saved: [Results; 5],
     pub filter: Filter,
     pub effort: Effort,
@@ -144,10 +147,21 @@ fn plural(count: usize, name: &str) -> String {
 
 impl App {
     pub fn new(context: &egui::Context, look: Look) -> Self {
+        let mut app = Self::empty(context, look);
+        if let Some(store) = session::Store::local() {
+            app.restore(store);
+        } else {
+            app.say("No settings folder. Results will not be saved.".into());
+        }
+        app
+    }
+
+    fn empty(context: &egui::Context, look: Look) -> Self {
         let choices = Start::ALL.map(|start| BOOK.choices(start));
         let start = Start::Portal as usize;
         let sword = choices[start].iter().position(|c| BOOK.items[c.item as usize] == "golden_sword").unwrap_or(0);
         App {
+            session: None,
             saved: Default::default(),
             filter: Filter::default(),
             effort: Effort::Medium,
@@ -205,6 +219,8 @@ impl App {
             self.arrange();
             let tally = engine.shared.tally();
             self.before = (self.before.0 + tally.found, self.before.1 + elapsed);
+            self.archive_hits();
+            self.checkpoint();
             if !self.filter.mode.overworld() {
                 return;
             }
@@ -235,6 +251,7 @@ impl App {
         self.chosen = None;
         self.note = None;
         self.before = (0, Duration::ZERO);
+        self.checkpoint();
     }
 
     fn refresh(&mut self) {
@@ -245,6 +262,10 @@ impl App {
             self.seen = tally.found;
             self.hits = engine.shared.best();
             self.arrange();
+            self.archive_hits();
+        }
+        if self.session.as_ref().is_some_and(session::Store::due) {
+            self.checkpoint();
         }
     }
 
@@ -603,14 +624,7 @@ impl App {
         widths[..5].copy_from_slice(&metrics.columns);
         widths[5] = right - inside.left() - widths.iter().sum::<f32>();
         let mut x = inside.left();
-        let columns = match self.filter.mode {
-            Mode::End => ["End seed", "Spawn", "Side", "Pillar Y", "Node Y", "Ranked flyaway"],
-            Mode::Rng => ["RNG seed", "Gold", "Pearls", "Obsidian", "String", "Flight and other trades"],
-            Mode::Nether => ["Nether seed", "Entry X, Z", "Total", "Bastion", "Fortress", ""],
-            Mode::Overworld => ["Overworld seed", "Start", "Distance", "", "", "Chest Loot"],
-            Mode::Combined if self.hits.first().is_some_and(|h| h.end.is_some()) => ["Seed", "Start", "Distance", "Bastion", "Fortress", "End and chest loot"],
-            _ => COLUMNS,
-        };
+        let columns = result_columns(self.filter.mode, self.hits.first().is_some_and(|h| h.end.is_some()));
         for (index, name) in columns.iter().enumerate() {
             let head = Rect::from_min_size(pos2(x, inside.top()), vec2(widths[index], metrics.head));
             if name.is_empty() {
@@ -655,32 +669,7 @@ impl App {
             twice |= response.double_clicked();
             let picked = self.chosen == Some(hit.seed);
             skin.line(&painter, line, picked, response.hovered());
-            let cells = if let Some((gold, items)) = hit.trades {
-                let mut other = items;
-                for i in [8, 14, 9] {
-                    other[i] = 0;
-                }
-                [
-                    hit.seed.to_string(),
-                    gold.to_string(),
-                    items[8].to_string(),
-                    items[14].to_string(),
-                    items[9].to_string(),
-                    format!("{}  {}", crate::end::ranked_offset(hit.seed).map_or("Straight (1/8)".into(), |n| format!("Diagonal +{n:.1}")), crate::barter::describe(&other).join(", ")),
-                ]
-            } else if hit.mode == Mode::End {
-                let e = hit.end.unwrap();
-                [hit.seed.to_string(), crate::end::SPAWNS[e.spawn].into(), e.side().into(), e.pillar.to_string(), e.node.to_string(), e.flight()]
-            } else {
-                [
-                    hit.seed.to_string(),
-                    if hit.mode == Mode::Nether { format!("{}, {}", hit.spawn.0, hit.spawn.1) } else { NAMES[hit.start as usize].to_string() },
-                    (if hit.mode == Mode::Nether { hit.score } else { hit.start_distance }).to_string(),
-                    hit.bastion.map_or("-".into(), |b| format!("{} {}", KINDS[b.0 as usize], b.3)),
-                    hit.fortress.map_or("-".into(), |f| f.2.to_string()),
-                    hit.end.map_or_else(|| hit.loot.clone(), |e| format!("{}  {}", e.summary(), hit.loot)),
-                ]
-            };
+            let cells = result_cells(hit);
             let tags = [None, hit.mode.overworld().then_some(Tag::Start(hit.start as usize)), None, hit.bastion.map(|b| Tag::Bastion(b.0 as usize)), None, None];
             let mut x = line.left();
             let top = line.top() + ((metrics.row - LINE) / 2.0).floor();
@@ -720,7 +709,9 @@ impl App {
             time += engine.began.elapsed();
             found += engine.shared.tally().found;
         }
-        let main = if let Some(problem) = self.filter.problem() {
+        let main = if let Some(warning) = self.session.as_ref().and_then(session::Store::warning) {
+            warning.into()
+        } else if let Some(problem) = self.filter.problem() {
             problem.into()
         } else if let Some((words, _)) = &self.note {
             words.clone()
@@ -892,7 +883,7 @@ impl App {
         }
         let mut board = Board { ui, skin, origin: pos2(tabs.right() + gap, tabs.top() + metrics.strip), enabled: true };
         let ready = !running && self.filter.problem().is_none();
-        let stretch = (metrics.page - 143.0) / 4.0;
+        let stretch = (metrics.page - 171.0) / 5.0;
         let place = |board: &Board, index: usize| board.area(0.0, BUTTONS[index] + stretch * index as f32, metrics.button.x, metrics.button.y);
         board.enabled = ready;
         let enter = board.ui.input(|i| i.key_pressed(Key::Enter)) && board.ui.memory(|m| m.focused().is_none());
@@ -913,8 +904,27 @@ impl App {
         if board.button(place(&board, 3), "Copy Seed", Part::Other) || shortcut {
             self.copy();
         }
+        let selected = self.chosen.and_then(|seed| self.hits.iter().find(|h| h.seed == seed));
+        board.enabled = selected.is_some();
+        let row = place(&board, 4);
+        let headings = board.ui.input(|i| i.modifiers.shift);
+        if board.button(row, "Copy Row", Part::Other) && let Some(hit) = selected {
+            let copied = crate::clipboard::copy(&sheet_row(hit, headings));
+            self.say(match (copied, headings) {
+                (false, _) => "The clipboard is not available",
+                (true, true) => "Copied headings and row for Sheets",
+                (true, false) => "Copied row for Sheets",
+            }.into());
+        }
+        if board.ui.rect_contains_pointer(row) && let Some(at) = board.ui.input(|i| i.pointer.hover_pos()) {
+            let lines = [
+                ("Copy the selected result for Google Sheets.".into(), None),
+                ("Shift-click to include column headings.".into(), None),
+            ];
+            board.tip(Id::unique("sheet tip"), &lines, at, all.shrink(metrics.edge));
+        }
         board.enabled = !self.hits.is_empty();
-        if board.button(place(&board, 4), "Save List", Part::Other) {
+        if board.button(place(&board, 5), "Save List", Part::Other) {
             self.save();
         }
         board.enabled = true;
@@ -941,13 +951,75 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.predictor.cancel();
-        self.halt();
+        self.finish_session();
     }
 }
 
 fn history_path() -> Option<std::path::PathBuf> {
     Some(crate::look::settings_dir()?.join("search-history-v1.json"))
+}
+
+fn result_columns(mode: Mode, has_end: bool) -> [&'static str; 6] {
+    match mode {
+        Mode::End => ["End seed", "Spawn", "Side", "Pillar Y", "Node Y", "Ranked flyaway"],
+        Mode::Rng => ["RNG seed", "Gold", "Pearls", "Obsidian", "String", "Flight and other trades"],
+        Mode::Nether => ["Nether seed", "Entry X, Z", "Total", "Bastion", "Fortress", ""],
+        Mode::Overworld => ["Overworld seed", "Start", "Distance", "", "", "Chest Loot"],
+        Mode::Combined if has_end => ["Seed", "Start", "Distance", "Bastion", "Fortress", "End and chest loot"],
+        _ => COLUMNS,
+    }
+}
+
+fn result_cells(hit: &Hit) -> [String; 6] {
+    if let Some((gold, items)) = hit.trades {
+        let mut other = items;
+        for i in [8, 14, 9] {
+            other[i] = 0;
+        }
+        [
+            hit.seed.to_string(),
+            gold.to_string(),
+            items[8].to_string(),
+            items[14].to_string(),
+            items[9].to_string(),
+            format!("{}  {}", crate::end::ranked_offset(hit.seed).map_or("Straight (1/8)".into(), |n| format!("Diagonal +{n:.1}")), crate::barter::describe(&other).join(", ")),
+        ]
+    } else if hit.mode == Mode::End {
+        let e = hit.end.unwrap();
+        [hit.seed.to_string(), crate::end::SPAWNS[e.spawn].into(), e.side().into(), e.pillar.to_string(), e.node.to_string(), e.flight()]
+    } else {
+        [
+            hit.seed.to_string(),
+            if hit.mode == Mode::Nether { format!("{}, {}", hit.spawn.0, hit.spawn.1) } else { NAMES[hit.start as usize].to_string() },
+            (if hit.mode == Mode::Nether { hit.score } else { hit.start_distance }).to_string(),
+            hit.bastion.map_or("-".into(), |b| format!("{} {}", KINDS[b.0 as usize], b.3)),
+            hit.fortress.map_or("-".into(), |f| f.2.to_string()),
+            hit.end.map_or_else(|| hit.loot.clone(), |e| format!("{}  {}", e.summary(), hit.loot)),
+        ]
+    }
+}
+
+fn sheet_row(hit: &Hit, headings: bool) -> String {
+    let columns = result_columns(hit.mode, hit.end.is_some());
+    let mut cells = result_cells(hit);
+    // Sheets rounds long numeric IDs. A leading apostrophe marks the seed as text.
+    cells[0].insert(0, '\'');
+    let mut row = String::new();
+    if headings {
+        for title in columns.into_iter().filter(|title| !title.is_empty()) {
+            row.push_str(title);
+            row.push('\t');
+        }
+        row.push_str("Status\tPlayer\tNotes\n");
+    }
+    for (title, cell) in columns.into_iter().zip(cells) {
+        if !title.is_empty() {
+            row.push_str(&cell.replace(['\t', '\r', '\n'], " "));
+            row.push('\t');
+        }
+    }
+    row.push_str("unverified\t\t");
+    row
 }
 
 fn details(hit: &Hit) -> Vec<Tagged> {
@@ -987,8 +1059,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.predictor.cancel();
-        self.halt();
+        self.finish_session();
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -1001,9 +1072,58 @@ mod dimension_ui {
     use super::*;
 
     #[test]
+    fn sheets_follows_the_result_columns_and_preserves_seed_digits() {
+        let mut hit = Hit {
+            mode: Mode::Combined,
+            seed: i64::MIN,
+            start: Start::Portal,
+            spawn: (-12, 3),
+            start_at: (10, 8),
+            start_distance: 23,
+            bastion: Some((3, 0, 0, 75)),
+            fortress: Some((0, 0, 56)),
+            loot: "golden sword (Looting III), 1 apple".into(),
+            chest: vec![],
+            end: None,
+            trades: None,
+            score: 131,
+        };
+        let row = sheet_row(&hit, false);
+        assert_eq!(row, "'-9223372036854775808\tRuined portal\t23\tBridge 75\t56\tgolden sword (Looting III), 1 apple\tunverified\t\t");
+        assert_eq!(sheet_row(&hit, true), format!("Seed\tStart\tDistance\tBastion\tFortress\tChest Loot\tStatus\tPlayer\tNotes\n{row}"));
+
+        hit.seed = i64::MAX;
+        hit.mode = Mode::Overworld;
+        hit.loot = "iron\tand\nobsidian".into();
+        assert_eq!(sheet_row(&hit, false), "'9223372036854775807\tRuined portal\t23\tiron and obsidian\tunverified\t\t");
+        hit.mode = Mode::Nether;
+        assert_eq!(sheet_row(&hit, false), "'9223372036854775807\t-12, 3\t131\tBridge 75\t56\tunverified\t\t");
+
+        hit.end = Some(crate::end::Setup { spawn: 2, front: false, pillar: 88, node: 83, rng_seed: None });
+        hit.mode = Mode::Combined;
+        assert!(sheet_row(&hit, true).contains("End and chest loot\tStatus"));
+        assert!(sheet_row(&hit, false).contains("Overhang · Back 88 · node Y83"));
+        hit.mode = Mode::End;
+        assert_eq!(sheet_row(&hit, false), "'9223372036854775807\tOverhang\tBack\t88\t83\t~Y93 to 108\tunverified\t\t");
+
+        hit.mode = Mode::Rng;
+        hit.end = None;
+        let mut trades = [0; 17];
+        trades[8] = 12;
+        trades[14] = 4;
+        trades[9] = 20;
+        trades[5] = 8;
+        hit.trades = Some((32, trades));
+        let rng = sheet_row(&hit, true);
+        assert!(rng.starts_with("RNG seed\tGold\tPearls\tObsidian\tString\tFlight and other trades\tStatus\tPlayer\tNotes\n"));
+        assert!(rng.contains("\n'9223372036854775807\t32\t12\t4\t20\t"));
+        assert!(rng.ends_with("Quartz x8\tunverified\t\t"));
+    }
+
+    #[test]
     fn switching_keeps_seeds_and_transfers_portal_coordinates() {
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, Look::Classic);
+        let mut app = App::empty(&ctx, Look::Classic);
         app.switch(Mode::Overworld, 0);
         let shared = crate::search::Shared::first_match(app.filter.clone());
         crate::search::Worker::new(&shared, 421).run();
@@ -1022,7 +1142,7 @@ mod dimension_ui {
     fn all_modes_fit_both_looks() {
         for look in Look::ALL {
             let ctx = egui::Context::default();
-            let mut app = App::new(&ctx, look);
+            let mut app = App::empty(&ctx, look);
             for (mode, tab) in [(Mode::Combined, 3), (Mode::Rng, 4), (Mode::Nether, 2), (Mode::End, 3), (Mode::Overworld, 0)] {
                 app.switch(mode, tab);
                 let size = app.skins[look as usize].as_ref().unwrap().metrics().size;
@@ -1040,6 +1160,9 @@ mod dimension_ui {
                     assert!(measured <= 135., "{look:?} {name} {measured}");
                 }
                 assert!(width - m.inset.x >= 592.);
+                assert!(skin.width("Copy Row") < m.button.x - 8.);
+                assert!(BUTTONS.windows(2).all(|pair| pair[1] - pair[0] > m.button.y));
+                assert!(BUTTONS.last().unwrap() + m.button.y <= m.page);
             }
         }
     }
