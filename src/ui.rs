@@ -13,6 +13,8 @@ use std::io::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod session;
+
 const NAME: &str = "Sift";
 const ABOUT: &str = "Seed Finder for 1.16.1";
 const BUTTONS: [f32; 6] = [0.0, 28.0, 56.0, 92.0, 120.0, 148.0];
@@ -52,7 +54,7 @@ struct Pick {
     count: i32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Results {
     hits: Vec<Hit>,
     searched: Option<Filter>,
@@ -61,6 +63,7 @@ struct Results {
 }
 
 pub struct App {
+    session: Option<session::Store>,
     saved: [Results; 5],
     pub filter: Filter,
     pub effort: Effort,
@@ -144,10 +147,21 @@ fn plural(count: usize, name: &str) -> String {
 
 impl App {
     pub fn new(context: &egui::Context, look: Look) -> Self {
+        let mut app = Self::empty(context, look);
+        if let Some(store) = session::Store::local() {
+            app.restore(store);
+        } else {
+            app.say("No settings folder. Results will not be saved.".into());
+        }
+        app
+    }
+
+    fn empty(context: &egui::Context, look: Look) -> Self {
         let choices = Start::ALL.map(|start| BOOK.choices(start));
         let start = Start::Portal as usize;
         let sword = choices[start].iter().position(|c| BOOK.items[c.item as usize] == "golden_sword").unwrap_or(0);
         App {
+            session: None,
             saved: Default::default(),
             filter: Filter::default(),
             effort: Effort::Medium,
@@ -205,6 +219,8 @@ impl App {
             self.arrange();
             let tally = engine.shared.tally();
             self.before = (self.before.0 + tally.found, self.before.1 + elapsed);
+            self.archive_hits();
+            self.checkpoint();
             if !self.filter.mode.overworld() {
                 return;
             }
@@ -235,6 +251,7 @@ impl App {
         self.chosen = None;
         self.note = None;
         self.before = (0, Duration::ZERO);
+        self.checkpoint();
     }
 
     fn refresh(&mut self) {
@@ -245,6 +262,10 @@ impl App {
             self.seen = tally.found;
             self.hits = engine.shared.best();
             self.arrange();
+            self.archive_hits();
+        }
+        if self.session.as_ref().is_some_and(session::Store::due) {
+            self.checkpoint();
         }
     }
 
@@ -688,7 +709,9 @@ impl App {
             time += engine.began.elapsed();
             found += engine.shared.tally().found;
         }
-        let main = if let Some(problem) = self.filter.problem() {
+        let main = if let Some(warning) = self.session.as_ref().and_then(session::Store::warning) {
+            warning.into()
+        } else if let Some(problem) = self.filter.problem() {
             problem.into()
         } else if let Some((words, _)) = &self.note {
             words.clone()
@@ -928,8 +951,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.predictor.cancel();
-        self.halt();
+        self.finish_session();
     }
 }
 
@@ -1037,8 +1059,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.predictor.cancel();
-        self.halt();
+        self.finish_session();
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -1102,7 +1123,7 @@ mod dimension_ui {
     #[test]
     fn switching_keeps_seeds_and_transfers_portal_coordinates() {
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, Look::Classic);
+        let mut app = App::empty(&ctx, Look::Classic);
         app.switch(Mode::Overworld, 0);
         let shared = crate::search::Shared::first_match(app.filter.clone());
         crate::search::Worker::new(&shared, 421).run();
@@ -1121,7 +1142,7 @@ mod dimension_ui {
     fn all_modes_fit_both_looks() {
         for look in Look::ALL {
             let ctx = egui::Context::default();
-            let mut app = App::new(&ctx, look);
+            let mut app = App::empty(&ctx, look);
             for (mode, tab) in [(Mode::Combined, 3), (Mode::Rng, 4), (Mode::Nether, 2), (Mode::End, 3), (Mode::Overworld, 0)] {
                 app.switch(mode, tab);
                 let size = app.skins[look as usize].as_ref().unwrap().metrics().size;

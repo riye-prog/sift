@@ -204,7 +204,7 @@ impl Filter {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Hit {
     pub mode: Mode,
     pub end: Option<crate::end::Setup>,

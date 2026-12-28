@@ -31,7 +31,7 @@ impl Default for EndFilter {
 
 pub const SPAWNS: [&str; 3] = ["Open", "Buried", "Overhang"];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Setup {
     pub spawn: usize,
     pub front: bool,
